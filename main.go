@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -19,6 +20,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -38,7 +40,9 @@ type config struct {
 	TokenTTL     string   `json:"token_ttl"`
 	RenewBefore  string   `json:"renew_before"`
 	Subject      string   `json:"subject"`
+	InjectHTML   string   `json:"inject_html"`
 	upstream     *url.URL
+	inject       []byte
 	public       *url.URL
 	peers        []netip.Prefix
 	ttl, renew   time.Duration
@@ -141,6 +145,14 @@ func loadConfig(path string) (config, error) {
 	if err = c.validate(); err != nil {
 		return c, err
 	}
+	if c.InjectHTML != "" {
+		if c.inject, err = os.ReadFile(c.InjectHTML); err != nil {
+			return c, fmt.Errorf("inject_html: %w", err)
+		}
+		if len(c.inject) > maxInjectSize {
+			return c, errors.New("inject_html exceeds 64 KiB")
+		}
+	}
 	return c, nil
 }
 
@@ -155,6 +167,9 @@ func (c *config) validate() error {
 			return errors.New("upstream and public_url must be HTTP(S) origins")
 		}
 		*item.dst = u
+	}
+	if c.InjectHTML != "" && !filepath.IsAbs(c.InjectHTML) {
+		return errors.New("inject_html must be an absolute path")
 	}
 	if c.ttl, err = time.ParseDuration(c.TokenTTL); err != nil {
 		return fmt.Errorf("token_ttl: %w", err)
@@ -370,6 +385,10 @@ func newProxy(c config, s session) *proxy {
 				q.Del("dpop")
 				r.Out.URL.RawQuery = q.Encode()
 			}
+			// Let the transport decompress HTML so the snippet can be inserted.
+			if len(c.inject) > 0 && wantsHTML(r.In) {
+				r.Out.Header.Del("Accept-Encoding")
+			}
 		},
 		ModifyResponse: func(r *http.Response) error {
 			cookies := r.Header.Values("Set-Cookie")
@@ -380,6 +399,9 @@ func newProxy(c config, s session) *proxy {
 					r.Header.Add("Set-Cookie", raw)
 				}
 			}
+			if len(c.inject) > 0 && wantsHTML(r.Request) {
+				return injectHTML(r, c.inject)
+			}
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
@@ -388,6 +410,50 @@ func newProxy(c config, s session) *proxy {
 		},
 	}
 	return p
+}
+
+const (
+	maxInjectSize = 64 << 10
+	maxHTMLSize   = 8 << 20
+)
+
+func wantsHTML(r *http.Request) bool {
+	return r != nil && r.Method == http.MethodGet && strings.Contains(r.Header.Get("Accept"), "text/html")
+}
+
+// injectHTML inserts snippet before the last </body> of an uncompressed HTML
+// document. Other responses pass through unchanged.
+func injectHTML(r *http.Response, snippet []byte) error {
+	if r.StatusCode != http.StatusOK || r.Header.Get("Content-Encoding") != "" ||
+		!strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "text/html") {
+		return nil
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxHTMLSize+1))
+	if err != nil {
+		r.Body.Close()
+		return err
+	}
+	if len(body) > maxHTMLSize {
+		// Too large to rewrite; stream it unchanged.
+		r.Body = struct {
+			io.Reader
+			io.Closer
+		}{io.MultiReader(bytes.NewReader(body), r.Body), r.Body}
+		return nil
+	}
+	r.Body.Close()
+	i := bytes.LastIndex(bytes.ToLower(body), []byte("</body>"))
+	if i < 0 {
+		i = len(body)
+	}
+	out := make([]byte, 0, len(body)+len(snippet))
+	out = append(append(append(out, body[:i]...), snippet...), body[i:]...)
+	r.Body = io.NopCloser(bytes.NewReader(out))
+	r.ContentLength = int64(len(out))
+	r.Header.Set("Content-Length", strconv.Itoa(len(out)))
+	r.Header.Del("ETag")
+	r.Header.Del("Last-Modified")
+	return nil
 }
 
 func isT3Cookie(name string) bool {

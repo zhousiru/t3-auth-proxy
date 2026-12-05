@@ -1,0 +1,25 @@
+<!-- Optional inject_html snippet: an opaque bar under the status bar of an
+     iOS/iPadOS home-screen app, which stops WebKit from drawing its
+     progressive scroll-edge blur there. Other browsers ignore it. -->
+<style>
+  .t3-auth-proxy-top-fix { display: none; }
+  @supports (-webkit-touch-callout: none) {
+    @media (display-mode: standalone) {
+      .t3-auth-proxy-top-fix {
+        display: block;
+        position: fixed;
+        top: 0;
+        left: 0;
+        right: 0;
+        height: max(env(safe-area-inset-top), 6px);
+        background-color: var(--app-chrome-background, var(--boot-background, #fff));
+        pointer-events: none;
+        z-index: 9999;
+      }
+      html.dark:not([data-theme-selected="true"]) .t3-auth-proxy-top-fix {
+        background-color: var(--app-chrome-background, #000);
+      }
+    }
+  }
+</style>
+<div class="t3-auth-proxy-top-fix" aria-hidden="true"></div>

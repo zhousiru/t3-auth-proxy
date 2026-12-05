@@ -69,6 +69,14 @@ The CLI's pairing-code lifetime is unrelated to these settings.
 .TP
 .B subject
 Label and subject for sessions created by this proxy. Default: t3-auth-proxy.
+.TP
+.B inject_html
+Optional absolute path to an HTML snippet (at most 64 KiB), read at startup.
+It is inserted before </body> of HTML documents requested with Accept: text/html.
+Those requests are fetched uncompressed from T3; other responses are unchanged.
+The release installs /usr/local/share/t3-auth-proxy/ios-pwa-top-fix.html, which
+removes the status bar blur of iOS and iPadOS home-screen apps.
+Restart the proxy after editing the snippet.
 .SH INSTALLATION
 Install the release binary, man page and systemd units with make install.
 Create /etc/t3-auth-proxy.conf from the example and configure T3 to listen on
@@ -108,6 +116,8 @@ and gateway target. Revoke the proxy's sessions when retiring the deployment.
 /etc/t3-auth-proxy.conf
 .br
 /var/lib/t3-auth-proxy-USER/session.json
+.br
+/usr/local/share/t3-auth-proxy/ios-pwa-top-fix.html
 .br
 /usr/local/lib/systemd/system/t3-auth-proxy*.service
 .SH UNINSTALLATION

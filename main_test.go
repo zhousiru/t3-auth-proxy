@@ -260,3 +260,75 @@ func TestRevokeOwnedSessions(t *testing.T) {
 		t.Fatal("repeat cleanup failed", err)
 	}
 }
+
+func TestHTMLInjection(t *testing.T) {
+	encodings := make(chan string, 8)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		encodings <- r.Header.Get("Accept-Encoding")
+		switch r.URL.Path {
+		case "/app.js":
+			w.Header().Set("Content-Type", "text/javascript")
+			fmt.Fprint(w, "x</body>")
+		case "/encoded":
+			w.Header().Set("Content-Type", "text/html")
+			w.Header().Set("Content-Encoding", "br")
+			fmt.Fprint(w, "opaque")
+		default:
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("ETag", `"abc"`)
+			fmt.Fprint(w, "<html><BODY><div id=root></div></BODY></html>")
+		}
+	}))
+	defer upstream.Close()
+	c := testConfig(t, upstream.URL)
+	c.inject = []byte("<i></i>")
+	p := newProxy(c, testSession("tok"))
+	w := serveGet(p, "/thread/1", "text/html,application/xhtml+xml")
+	want := "<html><BODY><div id=root></div><i></i></BODY></html>"
+	if <-encodings != "gzip" || w.Body.String() != want || w.Header().Get("Content-Length") != fmt.Sprint(len(want)) || w.Header().Get("ETag") != "" {
+		t.Fatalf("HTML not injected: %q %v", w.Body.String(), w.Header())
+	}
+	if w = serveGet(p, "/app.js", "*/*"); <-encodings != "gzip, br" || w.Body.String() != "x</body>" {
+		t.Fatal("non-HTML response modified")
+	}
+	if w = serveGet(p, "/encoded", "text/html"); <-encodings != "gzip" || w.Body.String() != "opaque" {
+		t.Fatal("encoded HTML modified")
+	}
+	c.inject = nil
+	if w = serveGet(newProxy(c, testSession("tok")), "/", "text/html"); w.Body.String() != "<html><BODY><div id=root></div></BODY></html>" {
+		t.Fatal("injection active without configuration")
+	}
+	<-encodings
+}
+
+func serveGet(p *proxy, path, accept string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest("GET", "https://code.example.com"+path, nil)
+	r.RemoteAddr = "127.0.0.1:1234"
+	r.Header.Set("Accept", accept)
+	r.Header.Set("Accept-Encoding", "gzip, br")
+	w := httptest.NewRecorder()
+	p.ServeHTTP(w, r)
+	return w
+}
+
+func TestInjectHTMLConfig(t *testing.T) {
+	dir := t.TempDir()
+	snippet := filepath.Join(dir, "inject.html")
+	if err := os.WriteFile(snippet, []byte("<i></i>"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		path string
+		ok   bool
+	}{{snippet, true}, {"inject.html", false}, {filepath.Join(dir, "missing"), false}} {
+		conf := filepath.Join(dir, "conf.json")
+		b, _ := json.Marshal(map[string]any{"public_url": "https://code.example.com", "state_dir": dir, "inject_html": tc.path})
+		if err := os.WriteFile(conf, b, 0644); err != nil {
+			t.Fatal(err)
+		}
+		c, err := loadConfig(conf)
+		if (err == nil) != tc.ok || (tc.ok && string(c.inject) != "<i></i>") {
+			t.Fatalf("%s: %v", tc.path, err)
+		}
+	}
+}
